@@ -113,6 +113,28 @@ async fn puts_a_stewards_key_ahead_of_the_hosts() {
 }
 
 #[tokio::test]
+async fn sends_if_match_on_updates_only() {
+    let h = start(&[], false).await;
+    let (did, [alice, ..]) = group(&h).await;
+    let (_, k) = key();
+    let said = call(
+        &h,
+        &alice,
+        "addRecoveryKey",
+        json!({"group": did, "key": k}),
+    )
+    .await;
+    assert_eq!(said.0, 200, "{}", said.1);
+    let flagged = h.plc.flagged.lock().unwrap();
+    let ours: Vec<bool> = flagged
+        .iter()
+        .filter(|(d, _)| *d == did)
+        .map(|(_, f)| *f)
+        .collect();
+    assert_eq!(ours, [false, true]);
+}
+
+#[tokio::test]
 async fn refuses_a_key_it_should_not_add_or_take_off() {
     let h = start(&[], false).await;
     let (did, [alice, bob, _]) = group(&h).await;

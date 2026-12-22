@@ -64,12 +64,12 @@ impl Directory {
 
     /// Publishes `op` as `did`'s next operation.
     pub async fn publish(&self, did: &str, op: &Signed) -> Result<()> {
-        let res = self
-            .http
-            .post(format!("{}/{did}", self.url))
-            .json(&op.to_json())
-            .send()
-            .await?;
+        let mut req = self.http.post(format!("{}/{did}", self.url));
+        // Rate-limited as an update. A genesis would get a 412.
+        if op.prev().is_some() {
+            req = req.header(reqwest::header::IF_MATCH, "*");
+        }
+        let res = req.json(&op.to_json()).send().await?;
         let status = res.status();
         if !status.is_success() {
             let said = res.text().await.unwrap_or_default();

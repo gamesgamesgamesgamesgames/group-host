@@ -11,7 +11,7 @@ pub mod spaces;
 
 use atproto::plc::Signed;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::get;
 use axum::{Json, Router};
 use group_host::Host;
@@ -31,6 +31,8 @@ pub struct Plc {
     pub ops: Mutex<HashMap<String, Vec<Signed>>>,
     /// Every operation taken, in order, as `/export` lists them.
     pub exported: Mutex<Vec<Value>>,
+    /// Whether each operation taken, by DID, came with `If-Match: *`.
+    pub flagged: Mutex<Vec<(String, bool)>>,
     /// How many times `/export` was asked.
     pub exports: std::sync::atomic::AtomicUsize,
     pub refuse: AtomicBool,
@@ -136,13 +138,18 @@ pub fn rewind(conn: &rusqlite::Connection, to: usize) {
 async fn publish(
     State(plc): State<Arc<Plc>>,
     Path(did): Path<String>,
+    headers: HeaderMap,
     Json(op): Json<Value>,
 ) -> StatusCode {
     let Ok(op) = Signed::from_json(&op) else {
         return StatusCode::BAD_REQUEST;
     };
+    let flagged = headers.get(header::IF_MATCH).is_some_and(|v| v == "*");
     let mut ops = plc.ops.lock().unwrap();
     let log = ops.entry(did.clone()).or_default();
+    if flagged && log.is_empty() {
+        return StatusCode::PRECONDITION_FAILED;
+    }
     let signed = match (log.last(), &op) {
         (
             None,
@@ -178,6 +185,7 @@ async fn publish(
         "nullified": false,
         "createdAt": format!("2026-01-01T{:02}:{:02}:{:02}.000Z", at / 3600, at / 60 % 60, at % 60),
     }));
+    plc.flagged.lock().unwrap().push((did, flagged));
     log.push(op);
     StatusCode::OK
 }
