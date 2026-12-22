@@ -7,6 +7,7 @@
 mod common;
 
 use atproto::space::SpaceRef;
+use axum::body::Bytes;
 use common::groups::*;
 use common::oauth::*;
 use common::spaces::*;
@@ -642,7 +643,11 @@ async fn an_admin_ends_a_space() {
     let body = json!({"spaceType": CALENDAR, "skey": "rides", "policy": readers});
     let said = method(&h, &alice, &did, &rides, "createSpace", body).await;
     assert_eq!(said.status, 200, "{}", said.body);
-    let picture = h.host.upload_blob(&did, b"map", "image/png").unwrap();
+    let picture = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"map"), "image/png")
+        .await
+        .unwrap();
     h.host
         .space_write(
             &did,

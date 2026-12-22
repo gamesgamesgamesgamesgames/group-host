@@ -6,7 +6,11 @@ isn't a port, a `PUBLIC_URL` that isn't an `http` or `https` origin, a
 `HANDLE_DOMAIN` without a leading dot, a `RESERVED_ADDRESSES` item that isn't
 one label of letters, digits and dashes, a `DID_WEB_SCHEME` other than
 `https` or `http`, a `BLOB_UPLOAD_LIMIT` or `LOGS_KEEP` that isn't a
-number, a `CONSOLE_URL` that isn't an `http` or `https` origin, a `RATE_LIMITS` other than
+number, a `BLOB_STORE` other than `disk` or `s3`, an `s3` store missing
+`S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, or
+`S3_SECRET_ACCESS_KEY`, an `S3_ENDPOINT` that isn't an `http` or `https`
+origin or that includes a username or password, an `S3_PREFIX` with a `.`
+or `..` segment, a `CONSOLE_URL` that isn't an `http` or `https` origin, a `RATE_LIMITS` other than
 `on` or `off`, or any of [how it shows itself](#how-it-shows-itself)
 that isn't as that says.
 It takes the others as given. In a comma-separated list, it trims each
@@ -19,13 +23,19 @@ item of spaces and a trailing `/`.
 | `SERVICE_DID` | its own DID | `did:web:` of `PUBLIC_URL`'s host, a port as `%3A` |
 | `HANDLE_DOMAIN` | the domain it makes groups' handles under, with its leading dot | `.test` |
 | `RESERVED_ADDRESSES` | labels under `HANDLE_DOMAIN` that the deployment uses for something else (`www,pds,plc`), comma-separated and in any case, which no new group may take as its address: `createGroup` and `provisionGroup` refuse one as `HandleTaken`, `importAccount`, `startAccountMove` and `migrateReceive` as `HandleNotAvailable`, `checkAddress` says it is not available, and `checkImport` answers it as `refused`. A group that has its address keeps it | none |
-| `DATA_DIR` | where it keeps its database (`host.sqlite`), blobs and keys (`host-secrets.json`), the lines it logged (`logs.sqlite`) and its usage counts (`stats.sqlite`) | `data` |
+| `DATA_DIR` | where it keeps its database (`host.sqlite`), blobs (unless `BLOB_STORE` is `s3`) and keys (`host-secrets.json`), the lines it logged (`logs.sqlite`) and its usage counts (`stats.sqlite`) | `data` |
 | `PLC_URL` | the PLC directory it publishes groups' `did:plc`s to | `https://plc.directory` |
 | `DID_WEB_SCHEME` | how it reads a `did:web`'s document and a handle's `/.well-known/atproto-did` (`https`, or `http` for test servers, where it also takes any name, as `127.0.0.1:2584`, for a handle). A host whose `PUBLIC_URL` is `https` reads a `did:web`'s or a handle's own host over `https` alone, whatever this says | `https` |
 | `DID_WEB_HOSTS` | where it reads the documents of some `did:web`s instead of at their own host, as comma-separated `host=address` pairs, for test servers (`grain.social=127.0.0.1:2584`) | none |
 | `HANDLE_RESOLVERS` | how it resolves a handle, trying each in turn until one names a DID: `well-known` for the handle's own `/.well-known/atproto-did` (over the scheme `DID_WEB_SCHEME` says), or a service answering `com.atproto.identity.resolveHandle` (which reads its DNS record). It asks a handle's own host as `PUBLIC_URL` says, and a service as it's set. It drops a trailing `/`. Whose a handle is, it keeps five minutes, but asks again to check a group's own domain or an account moving here | `well-known,https://public.api.bsky.app` |
 | `DNS_SERVERS` | the DNS servers, as comma-separated addresses with their ports, it asks for the `_lexicon` TXT record of another app's permission set that an app signing in as a group asks for ([signing in](../design/signing-in.md#narrowing-at-approval)). It reads the set from its publisher's repo as `com.atproto.sync.getRecord` proves it | `1.1.1.1:53,8.8.8.8:53` |
 | `BLOB_UPLOAD_LIMIT` | the most bytes one blob may be, whether uploaded or brought with a group, an account or a space. `describeServer` answers it | 52428800 (50 MiB) |
+| `BLOB_STORE` | where it keeps blob bytes: `disk`, as files under `DATA_DIR/blobs`, or `s3`, as objects in an S3-compatible bucket (Amazon S3, Cloudflare R2, MinIO) set by the `S3_*` variables. Both name each blob `<did>/<cid>`, with the DID's `:` written as `_`, so you can move a host's blobs from one to the other by copying that tree ([deploying](../deploying.md#keeping-blobs-in-a-bucket)) | `disk` |
+| `S3_ENDPOINT` | the store's origin, `http` or `https`, with no path. The host makes path-style requests (`<endpoint>/<bucket>/<key>`), signs each one with AWS Signature Version 4, and doesn't follow redirects. Use `https://<account>.r2.cloudflarestorage.com` for R2, or `https://s3.<region>.amazonaws.com` with the bucket's region for Amazon S3. Credentials go in `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`, never in this URL | required for `s3` |
+| `S3_BUCKET` | the bucket's name | required for `s3` |
+| `S3_REGION` | the region requests are signed for. Use `auto` for R2 | `us-east-1` |
+| `S3_PREFIX` | a prefix for every key, followed by a `/`. With `group-host`, a key looks like `group-host/<did>/<cid>`. Leading and trailing `/`s are dropped, and `.` and `..` segments aren't allowed | none |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | the key the host signs requests with. It needs permission to put, get, and delete objects in the bucket | required for `s3` |
 | `CONSOLE_URL` | where the console is, an `http` or `https` origin with no path. The host sends a member there to approve an app or an MCP client (`/authorize`). It's the console's OAuth client id and callbacks when people sign in (`/console/…`) and the one `Origin` the host takes its session cookie from. Only where it's `https` at a public name is the console a client any authorization server takes. Anywhere else (on `http`, or at a name under `test`, `local`, `localhost`, `invalid` or `example`) it runs as a client for development, for a stand-in authorization server ([signing in](../design/signing-in.md#signing-people-in-to-the-console)). When it's `https`, the cookie is `Secure` and named `__Host-` | `PUBLIC_URL` |
 | `PROVISIONING_CLIENTS` | the apps the host makes groups for with `provisionGroup`, as comma-separated OAuth client ids. It matches each as written, a trailing `/` included. `*` allows any | none |
 | `ACTOR_SEARCH` | where `searchActors` looks up a handle as someone types it. `plc` reads the handles in `PLC_URL`'s own export a page at a time and keeps them a minute. Otherwise it's the URL of a service answering `tech.waow.typeahead.searchActors` | typeahead.waow.tech's when `PLC_URL` is `https://plc.directory`, else `plc` |

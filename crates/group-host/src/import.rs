@@ -303,7 +303,7 @@ impl Host {
         match read {
             Ok(blob) => {
                 let mime = blob.mime_type.unwrap_or_default();
-                self.upload_blob(did, &blob.bytes, &mime)?;
+                self.upload_blob(did, blob.bytes, &mime).await?;
                 Ok(true)
             }
             Err(e) if lost(&e) => {

@@ -649,6 +649,17 @@ pub const MIGRATIONS: &[&str] = &[
     DROP TABLE mcp_request;
     DROP TABLE mcp_grant;
 ",
+    // Blob bytes waiting to be deleted, queued with their row's deletion.
+    "
+    CREATE TABLE blob_deletion (
+        did TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        due INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (did, cid)
+    );
+    CREATE INDEX blob_deletion_due ON blob_deletion (due);
+",
 ];
 
 /// The host's own tables, migrated with atproto-sqlite's stores in one
@@ -669,8 +680,16 @@ const FORGET_ORPHAN: &str = "DELETE FROM blob WHERE did = ?1 AND cid = ?2 AND te
 const PUT_BLOB: &str = "INSERT INTO blob (did, cid, mime_type, size, temporary, created_at) VALUES (?1, ?2, ?3, ?4, 1, ?5) ON CONFLICT (did, cid) DO UPDATE SET mime_type = excluded.mime_type";
 const GET_BLOB: &str = "SELECT mime_type, size, temporary FROM blob WHERE did = ?1 AND cid = ?2";
 const LIST_BLOBS: &str = "SELECT DISTINCT rb.cid FROM record_blob rb JOIN record r ON r.did = rb.did AND r.collection = rb.collection AND r.rkey = rb.rkey WHERE rb.did = ?1 AND r.rev > ?2 AND rb.cid > ?3 ORDER BY rb.cid LIMIT ?4";
-const SWEEP_BLOBS: &str =
-    "DELETE FROM blob WHERE temporary = 1 AND created_at < ?1 RETURNING did, cid";
+const SWEEP_BLOBS: &str = "DELETE FROM blob WHERE temporary = 1 AND created_at < ?1";
+const LET_GO: &str = "INSERT OR REPLACE INTO blob_deletion (did, cid) VALUES (?1, ?2)";
+const LET_GO_SWEPT: &str = "INSERT OR REPLACE INTO blob_deletion (did, cid) SELECT did, cid FROM blob WHERE temporary = 1 AND created_at < ?1";
+const LET_GO_ALL: &str =
+    "INSERT OR REPLACE INTO blob_deletion (did, cid) SELECT did, cid FROM blob WHERE did = ?1";
+const BLOB_DELETIONS: &str = "SELECT did, cid, attempts FROM blob_deletion WHERE due <= ?1";
+const KEPT_AGAIN: &str = "DELETE FROM blob_deletion WHERE did = ?1 AND cid = ?2 AND EXISTS (SELECT 1 FROM blob WHERE did = ?1 AND cid = ?2)";
+const BLOB_DELETED: &str = "DELETE FROM blob_deletion WHERE did = ?1 AND cid = ?2";
+const BLOB_DELETION_LATER: &str =
+    "UPDATE blob_deletion SET attempts = ?3, due = ?4 WHERE did = ?1 AND cid = ?2";
 const SEQUENCE: &str = "INSERT INTO event (did, kind, body) VALUES (?1, ?2, ?3)";
 const EVENTS: &str = "SELECT seq, kind, body FROM event WHERE seq > ?1 ORDER BY seq LIMIT ?2";
 const ACCOUNTS: &str =
@@ -845,7 +864,7 @@ const FORGET_ACCOUNT: &[&str] = &[
     "DELETE FROM record WHERE did = ?1",
     "DELETE FROM repo WHERE did = ?1",
 ];
-const FORGET_BLOBS: &str = "DELETE FROM blob WHERE did = ?1 RETURNING cid";
+const FORGET_BLOBS: &str = "DELETE FROM blob WHERE did = ?1";
 const COLLECTIONS: &str =
     "SELECT DISTINCT collection FROM record WHERE did = ?1 ORDER BY collection";
 
@@ -920,6 +939,11 @@ pub struct Sequenced {
     pub seq: i64,
     pub kind: String,
     pub body: Vec<u8>,
+}
+
+fn let_go(tx: &rusqlite::Transaction, did: &str, cid: &Cid) -> Result<()> {
+    tx.execute(LET_GO, params![did, cid.to_string()])?;
+    Ok(())
 }
 
 /// The blobs the record at `collection/rkey` references now.
@@ -1129,6 +1153,15 @@ pub struct Blob {
     pub mime_type: String,
     pub size: i64,
     pub temporary: bool,
+}
+
+/// A blob whose bytes are queued for deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobDeletion {
+    pub did: String,
+    pub cid: Cid,
+    /// How many deletes have failed.
+    pub attempts: i64,
 }
 
 fn writer(row: &rusqlite::Row) -> rusqlite::Result<Writer> {
@@ -1388,10 +1421,10 @@ impl Store {
     }
 
     /// Moves `did`'s repo from `prev` to `head`, with `changes` and
-    /// `events`, unless another commit moved it first: none then, and
+    /// `events`, unless another commit moved it first: `false` then, and
     /// nothing changes. Each record's blobs are linked to it and made
     /// permanent; the blobs no record references any more are forgotten,
-    /// and answered, for their files to go.
+    /// and their bytes queued for deletion.
     pub fn commit(
         &self,
         did: &str,
@@ -1399,7 +1432,7 @@ impl Store {
         head: &Head,
         changes: &[Change],
         events: &[Event],
-    ) -> Result<Option<Vec<Cid>>> {
+    ) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let moved = tx.execute(
@@ -1413,7 +1446,7 @@ impl Store {
             ],
         );
         if moved? == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         let mut unlinked = Vec::new();
         for Change {
@@ -1444,16 +1477,15 @@ impl Store {
             };
             done?;
         }
-        let mut orphans = Vec::new();
         for cid in unlinked {
             let gone = tx.execute(FORGET_ORPHAN, params![did, cid.to_string()]);
             if gone? > 0 {
-                orphans.push(cid);
+                let_go(&tx, did, &cid)?;
             }
         }
         sequence(&tx, did, events)?;
         tx.commit()?;
-        Ok(Some(orphans))
+        Ok(true)
     }
 
     /// Keeps a blob of `did`'s, temporary until a record references it; one
@@ -1504,14 +1536,52 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Forgets the temporary blobs made before `cutoff`, answering them,
-    /// for their files to go.
-    pub fn sweep_blobs(&self, cutoff: i64) -> Result<Vec<(String, Cid)>> {
+    /// Forgets the temporary blobs made before `cutoff` and queues their
+    /// bytes for deletion, returning how many.
+    pub fn sweep_blobs(&self, cutoff: i64) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(LET_GO_SWEPT, [cutoff])?;
+        let swept = tx.execute(SWEEP_BLOBS, [cutoff])?;
+        tx.commit()?;
+        Ok(swept)
+    }
+
+    /// The queued deletions due by `now`.
+    pub fn blob_deletions(&self, now: i64) -> Result<Vec<BlobDeletion>> {
         let conn = self.conn();
-        let mut q = conn.prepare(SWEEP_BLOBS)?;
-        let rows = q.query_map([cutoff], |r| Ok((r.get(0)?, cid(r.get(1)?))));
+        let mut q = conn.prepare(BLOB_DELETIONS)?;
+        let rows = q.query_map([now], |r| {
+            Ok(BlobDeletion {
+                did: r.get(0)?,
+                cid: cid(r.get(1)?),
+                attempts: r.get(2)?,
+            })
+        });
         let rows = rows?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Drops `did`'s blob `cid` from the queue if it has a row again,
+    /// returning whether it did.
+    pub fn kept_again(&self, did: &str, cid: &Cid) -> Result<bool> {
+        let kept = params![did, cid.to_string()];
+        Ok(self.conn().execute(KEPT_AGAIN, kept)? > 0)
+    }
+
+    /// Drops `did`'s blob `cid` from the queue once its bytes are gone.
+    pub fn blob_deleted(&self, did: &str, cid: &Cid) -> Result<()> {
+        self.conn()
+            .execute(BLOB_DELETED, params![did, cid.to_string()])?;
+        Ok(())
+    }
+
+    /// Retries deleting `did`'s blob `cid` at `due`, after `attempts`
+    /// failures.
+    pub fn delete_blob_later(&self, did: &str, cid: &Cid, attempts: i64, due: i64) -> Result<()> {
+        let later = params![did, cid.to_string(), attempts, due];
+        self.conn().execute(BLOB_DELETION_LATER, later)?;
+        Ok(())
     }
 
     /// `did`'s repo in `space`, if it has written there.
@@ -1537,7 +1607,7 @@ impl Store {
 
     /// Moves `did`'s repo in `space` from `prev` (none for its first
     /// write) to `head`, with `changes`, each kept as an op, unless another
-    /// write moved it first: none then, and nothing changes. Blobs are
+    /// write moved it first: `false` then, and nothing changes. Blobs are
     /// linked and forgotten as [`Store::commit`] does. A `fresh` commit,
     /// an import's, starts the repo's ops over from it: none kept, its own
     /// or before.
@@ -1549,7 +1619,7 @@ impl Store {
         head: &SpaceHead,
         changes: &[Change],
         fresh: bool,
-    ) -> Result<Option<Vec<Cid>>> {
+    ) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let moved = match prev {
@@ -1557,7 +1627,7 @@ impl Store {
             Some(prev) => tx.execute(SPACE_MOVE, params![did, space, head.rev, head.state, prev]),
         };
         if moved? == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         if fresh {
             let forgot = tx.execute(SPACE_OPS_FORGET, params![did, space]);
@@ -1600,15 +1670,14 @@ impl Store {
                 op?;
             }
         }
-        let mut orphans = Vec::new();
         for cid in unlinked {
             let gone = tx.execute(FORGET_ORPHAN, params![did, cid.to_string()]);
             if gone? > 0 {
-                orphans.push(cid);
+                let_go(&tx, did, &cid)?;
             }
         }
         tx.commit()?;
-        Ok(Some(orphans))
+        Ok(true)
     }
 
     /// `did`'s record in `space` at `collection/rkey`.
@@ -1789,15 +1858,10 @@ impl Store {
     }
 
     /// Forgets the space at `uri` and `authority`'s own repo in it, at
-    /// `now`, remembering it as deleted. The blobs only that repo
-    /// referenced, for their files to go, and the syncers that were
+    /// `now`, remembering it as deleted, and queues the bytes of the blobs
+    /// only that repo referenced. Returns the syncers that were
     /// registered, lapsed or not, to tell.
-    pub fn delete_space(
-        &self,
-        uri: &str,
-        authority: &str,
-        now: i64,
-    ) -> Result<(Vec<Cid>, Vec<Registration>)> {
+    pub fn delete_space(&self, uri: &str, authority: &str, now: i64) -> Result<Vec<Registration>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let registered = {
@@ -1822,15 +1886,14 @@ impl Store {
         }
         let marked = tx.execute(MARK_DELETED, params![uri, authority, now]);
         marked?;
-        let mut orphans = Vec::new();
         for cid in unlinked {
             let gone = tx.execute(FORGET_ORPHAN, params![authority, cid.to_string()]);
             if gone? > 0 {
-                orphans.push(cid);
+                let_go(&tx, authority, &cid)?;
             }
         }
         tx.commit()?;
-        Ok((orphans, registered))
+        Ok(registered)
     }
 
     /// How far the index has read `did`'s repo in `space`: its revision and
@@ -2604,25 +2667,22 @@ impl Store {
     }
 
     /// Forgets `did`: its account, its repos, its spaces and what the host
-    /// keeps of them, with `events`. The blobs it had, for their files to
-    /// go.
-    pub fn delete_account(&self, did: &str, events: &[Event]) -> Result<Vec<Cid>> {
+    /// keeps of them, with `events`, and queues its blobs' bytes for
+    /// deletion.
+    pub fn delete_account(&self, did: &str, events: &[Event]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         for sql in FORGET_ACCOUNT {
             let gone = tx.execute(sql, [did]);
             gone?;
         }
-        let blobs = {
-            let mut q = tx.prepare(FORGET_BLOBS)?;
-            let rows = q.query_map([did], |r| Ok(cid(r.get(0)?)));
-            rows?.collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        tx.execute(LET_GO_ALL, [did])?;
+        tx.execute(FORGET_BLOBS, [did])?;
         let gone = tx.execute("DELETE FROM account WHERE did = ?1", [did]);
         gone?;
         sequence(&tx, did, events)?;
         tx.commit()?;
-        Ok(blobs)
+        Ok(())
     }
 
     /// Up to `limit` events after `cursor`, in order.

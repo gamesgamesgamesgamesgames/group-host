@@ -153,10 +153,9 @@ impl Host {
             .store
             .space_commit(&account.did, &uri, prev, &new, &changes, asked.fresh);
         let raced = format!("{did}'s repo in {uri} moved under a write");
-        let orphans = moved
-            .and_then(|moved| moved.context(raced))
-            .map_err(internal)?;
-        self.remove_blobs(orphans.iter().map(|cid| (account.did.as_str(), cid)));
+        let made = moved.and_then(|moved| moved.then_some(()).context(raced));
+        made.map_err(internal)?;
+        self.delete_let_go();
         let commit = Commit {
             repo: account.did.clone(),
             space: uri,

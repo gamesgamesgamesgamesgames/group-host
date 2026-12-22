@@ -5,6 +5,7 @@
 
 mod common;
 
+use axum::body::Bytes;
 use common::groups::*;
 use common::oauth::*;
 use common::spaces::*;
@@ -152,7 +153,11 @@ async fn refuses_an_about_record_or_config_it_should_not_keep() {
     let (h, did, [alice, bob, carol]) = group().await;
     let (app, token) = console(&h, &did, &alice).await;
     let meta = meta_space(&did);
-    let words = h.host.upload_blob(&did, b"words", "text/plain").unwrap();
+    let words = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"words"), "text/plain")
+        .await
+        .unwrap();
     let moving = uploaded(&h, &app, &token, b"GIF89a".to_vec(), "image/gif").await;
     let large = uploaded(&h, &app, &token, vec![0; 2_000_001], "image/png").await;
     let face = uploaded(&h, &app, &token, b"face".to_vec(), "image/webp").await;
@@ -542,12 +547,20 @@ async fn shows_an_image_to_whoever_may_see_a_record_that_holds_it() {
     assert_eq!(synced(cid(&photo)).await.0, 200);
 
     // A file that is no image is not served as one, wherever it is held.
-    let text = h.host.upload_blob(&did, b"words", "text/plain").unwrap();
+    let text = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"words"), "text/plain")
+        .await
+        .unwrap();
     h.host.write(&did, &[holding("words", &text)]).unwrap();
     assert_eq!(image(&h, &did, &cid(&text), None).await.0, 404);
 
     // Nothing of its held by no record, and no CID at all.
-    let loose = h.host.upload_blob(&did, b"loose", "image/png").unwrap();
+    let loose = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"loose"), "image/png")
+        .await
+        .unwrap();
     assert_eq!(image(&h, &did, &cid(&loose), None).await.0, 404);
     assert_eq!(image(&h, &did, "not-a-cid", None).await.0, 404);
 

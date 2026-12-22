@@ -81,6 +81,8 @@ Compose reads these and passes each to the host under the name the host knows:
 | `GROUP_HOST_CRAWLERS` | `PDS_CRAWLERS` | none |
 | `GROUP_HOST_SIGNUP_PDS` | `SIGNUP_PDS` | `https://bsky.social` |
 | `GROUP_HOST_BLOB_UPLOAD_LIMIT` | host `BLOB_UPLOAD_LIMIT` and console `BODY_SIZE_LIMIT` | `52428800` |
+| `GROUP_HOST_BLOB_STORE` | `BLOB_STORE`. Set it to `s3` to keep blobs in a bucket ([keeping blobs in a bucket](#keeping-blobs-in-a-bucket)) | `disk` |
+| `GROUP_HOST_S3_ENDPOINT`, `GROUP_HOST_S3_BUCKET`, `GROUP_HOST_S3_REGION`, `GROUP_HOST_S3_PREFIX`, `GROUP_HOST_S3_ACCESS_KEY_ID`, `GROUP_HOST_S3_SECRET_ACCESS_KEY` | the same names without `GROUP_HOST_`, for the bucket ([config](reference/config.md)) | none |
 | `GROUP_HOST_LOG` | `RUST_LOG` | `info` |
 | `GROUP_HOST_ADMINS` | `HOST_ADMINS`, the operators who read its logs and stats and may always start groups | none |
 | `GROUP_HOST_RESERVED_ADDRESSES` | `RESERVED_ADDRESSES`, the labels under the handle domain your deployment uses for something else, which no new group may take | none |
@@ -279,9 +281,32 @@ docker compose up -d console
 
 On SIGTERM the host answers the requests already under way, within its 30-second grace period, then exits. The proxy holds new requests until the new host answers. Compose replaces the console the same way. It keeps no state, so a rollout could start a new console beside the old one instead. Neither service sets `container_name`, so that stays possible. When it's stopped, the console finishes its requests within a 35-second grace period.
 
+## Keeping blobs in a bucket
+
+Blobs live in the data directory by default. If you set `GROUP_HOST_BLOB_STORE` to `s3`, the host keeps them in an S3-compatible bucket instead (Amazon S3, Cloudflare R2, MinIO, and so on), and the data directory only holds the database, keys, logs, and counts. Here's the setup for R2, with an API token that can read and write the bucket:
+
+```sh
+GROUP_HOST_BLOB_STORE=s3
+GROUP_HOST_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+GROUP_HOST_S3_BUCKET=group-host-blobs
+GROUP_HOST_S3_REGION=auto
+GROUP_HOST_S3_ACCESS_KEY_ID=<the token's access key id>
+GROUP_HOST_S3_SECRET_ACCESS_KEY=<the token's secret access key>
+```
+
+The database still tracks which blobs a group has, and the bucket holds their bytes. Each object has the same name as its file under `/data/blobs` (`<did>/<cid>`), after any `GROUP_HOST_S3_PREFIX`. To move an existing host's blobs to a bucket, stop the host, copy that directory into the bucket as is, then start it with the variables above:
+
+```sh
+docker compose stop host
+aws s3 sync /var/lib/group-host/blobs s3://group-host-blobs --endpoint-url https://<account>.r2.cloudflarestorage.com
+docker compose up -d host
+```
+
+When a blob's last record lets go of it, or an upload goes unused for a day, the host deletes its row and queues its bytes for deletion in the same transaction, so the queue survives a restart. This works the same on disk and in a bucket. If a delete fails, the host tries again after about a minute, doubling the wait each time up to an hour, and again when it starts. If the same blob is uploaded again before its bytes are deleted, it keeps them.
+
 ## Backing up
 
-The data directory holds everything the host knows. There's `host.sqlite`, the database of accounts, repos, spaces, members, tokens and the index. There are the blobs, and there's `host-secrets.json`, which holds the host's keys. `logs.sqlite` and `stats.sqlite`, its logs and counts, need no backing up.
+The data directory holds everything the host knows. There's `host.sqlite`, the database of accounts, repos, spaces, members, tokens and the index. There are the blobs, unless they're in a bucket, and there's `host-secrets.json`, which holds the host's keys. `logs.sqlite` and `stats.sqlite`, its logs and counts, need no backing up.
 
 The host writes `host-secrets.json` the first time it starts, and it isn't set in config. Among its keys is the rotation key the host signs every group's PLC operations with. If it's lost, a group whose stewards hold no recovery key of their own can never change its identity again. [Recovery](design/recovery.md) explains what stewards can hold.
 

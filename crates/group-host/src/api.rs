@@ -333,7 +333,7 @@ pub async fn get_blob(
     let cid = p.cid.to_cid().map_err(|e| invalid(format!("cid: {e}")))?;
     let public = host.store.held_publicly(&did, &cid);
     let found = match public.map_err(internal)? {
-        true => host.read_blob(&did, &cid).map_err(internal)?,
+        true => host.read_blob(&did, &cid).await.map_err(internal)?,
         false => None,
     };
     let not_found = || {

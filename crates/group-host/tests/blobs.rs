@@ -4,6 +4,7 @@
 mod common;
 
 use atproto::{Cid, Value, drisl};
+use axum::body::Bytes;
 use common::{Running, start};
 use group_host::blobs::TEMPORARY_FOR;
 use group_host::repo::Write;
@@ -42,7 +43,11 @@ async fn serves_a_blob_once_a_record_references_it() {
     let h = start(&[], false).await;
     let did = h.host.create_account(RIDERS).await.unwrap();
     let picture = b"\x89PNG not really".to_vec();
-    let r = h.host.upload_blob(&did, &picture, "image/png").unwrap();
+    let r = h
+        .host
+        .upload_blob(&did, picture.clone().into(), "image/png")
+        .await
+        .unwrap();
     assert_eq!(r["mimeType"], "image/png");
     assert_eq!(r["size"], picture.len());
     let cid = link(&r);
@@ -108,7 +113,11 @@ async fn serves_a_blob_kept_with_a_bare_type_as_the_reference_does() {
         ),
     ] {
         let did = h.host.create_account(handle).await.unwrap();
-        let r = h.host.upload_blob(&did, bytes, sent).unwrap();
+        let r = h
+            .host
+            .upload_blob(&did, Bytes::from_static(bytes), sent)
+            .await
+            .unwrap();
         assert_eq!(r["mimeType"], kept);
         // The record names it as the records it came with do: a ref of
         // no type is no ref.
@@ -127,7 +136,11 @@ async fn serves_a_blob_kept_with_a_bare_type_as_the_reference_does() {
 async fn keeps_a_blob_while_any_record_references_it() {
     let h = start(&[], false).await;
     let did = h.host.create_account(RIDERS).await.unwrap();
-    let r = h.host.upload_blob(&did, b"shared", "image/png").unwrap();
+    let r = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"shared"), "image/png")
+        .await
+        .unwrap();
     let cid = link(&r);
     h.host
         .write(&did, &[about("a", &r), about("b", &r)])
@@ -158,6 +171,8 @@ async fn keeps_a_blob_while_any_record_references_it() {
         .join("blobs")
         .join(did.replace(':', "_"))
         .join(&cid);
+    assert!(file.exists());
+    assert_eq!(h.host.delete_blobs(now_millis()).await.unwrap(), 1);
     assert!(!file.exists());
 }
 
@@ -165,10 +180,18 @@ async fn keeps_a_blob_while_any_record_references_it() {
 async fn lists_blobs_a_page_at_a_time_and_since_a_rev() {
     let h = start(&[], false).await;
     let did = h.host.create_account(RIDERS).await.unwrap();
-    let a = h.host.upload_blob(&did, b"one", "").unwrap();
+    let a = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"one"), "")
+        .await
+        .unwrap();
     assert_eq!(a["mimeType"], "application/octet-stream");
     let first = h.host.write(&did, &[about("a", &a)]).unwrap();
-    let b = h.host.upload_blob(&did, b"two", "image/png").unwrap();
+    let b = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"two"), "image/png")
+        .await
+        .unwrap();
     h.host.write(&did, &[about("b", &b)]).unwrap();
     let mut both = [link(&a), link(&b)];
     both.sort();
@@ -218,14 +241,16 @@ async fn refuses_what_it_cannot_keep_or_find() {
     let did = h.host.create_account(RIDERS).await.unwrap();
     assert_eq!(
         h.host
-            .upload_blob(&did, b"too big", "image/png")
+            .upload_blob(&did, Bytes::from_static(b"too big"), "image/png")
+            .await
             .unwrap_err()
             .error,
         "BlobTooLarge"
     );
     assert_eq!(
         h.host
-            .upload_blob("did:plc:nobody", b"x", "image/png")
+            .upload_blob("did:plc:nobody", Bytes::from_static(b"x"), "image/png")
+            .await
             .unwrap_err()
             .error,
         "RepoNotFound"
@@ -267,9 +292,17 @@ async fn refuses_what_it_cannot_keep_or_find() {
 async fn sweeps_uploads_no_record_took() {
     let h = start(&[], false).await;
     let did = h.host.create_account(RIDERS).await.unwrap();
-    let kept = h.host.upload_blob(&did, b"kept", "image/png").unwrap();
+    let kept = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"kept"), "image/png")
+        .await
+        .unwrap();
     h.host.write(&did, &[about("self", &kept)]).unwrap();
-    let left = h.host.upload_blob(&did, b"left", "image/png").unwrap();
+    let left = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"left"), "image/png")
+        .await
+        .unwrap();
     assert_eq!(h.host.sweep_blobs(now_millis()).unwrap(), 0);
     assert_eq!(
         h.host
@@ -278,6 +311,47 @@ async fn sweeps_uploads_no_record_took() {
         1
     );
     let dir = h.data.path().join("blobs").join(did.replace(':', "_"));
+    assert!(dir.join(link(&left)).exists());
+    assert_eq!(h.host.delete_blobs(now_millis()).await.unwrap(), 1);
     assert!(!dir.join(link(&left)).exists());
     assert!(dir.join(link(&kept)).exists());
+}
+
+#[tokio::test]
+async fn retries_a_failed_file_delete() {
+    let h = start(&[], false).await;
+    let did = h.host.create_account(RIDERS).await.unwrap();
+    let r = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"face"), "image/png")
+        .await;
+    let r = r.unwrap();
+    h.host.write(&did, &[about("self", &r)]).unwrap();
+    let unwritten = Write::Delete {
+        collection: "org.atgrp.about".into(),
+        rkey: "self".into(),
+    };
+    h.host.write(&did, &[unwritten]).unwrap();
+
+    // A directory in the file's place makes the delete fail.
+    let file = h.data.path().join("blobs").join(did.replace(':', "_"));
+    let file = file.join(link(&r));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    assert_eq!(h.host.delete_blobs(now_millis()).await.unwrap(), 0);
+    let later = now_millis() + 2 * 60 * 60 * 1000;
+    assert_eq!(h.host.store.blob_deletions(later).unwrap().len(), 1);
+
+    std::fs::remove_dir_all(&file).unwrap();
+    assert_eq!(h.host.delete_blobs(later).await.unwrap(), 1);
+    assert!(h.host.store.blob_deletions(later).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn warns_when_the_deletion_queue_cannot_be_read() {
+    let h = start(&[], false).await;
+    let conn = rusqlite::Connection::open(h.data.path().join("host.sqlite")).unwrap();
+    conn.execute_batch("DROP TABLE blob_deletion").unwrap();
+    assert!(h.host.delete_blobs(now_millis()).await.is_err());
+    h.host.delete_blobs_noted(now_millis()).await;
 }

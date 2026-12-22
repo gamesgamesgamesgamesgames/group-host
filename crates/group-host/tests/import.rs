@@ -443,7 +443,10 @@ async fn copies_its_repo_and_files_switched_off_and_says_what_the_directory_shou
             .is_none()
     );
     let avatar = Cid::of_raw(AVATAR);
-    assert_eq!(host.read_blob(&w.did, &avatar).unwrap().unwrap().1, AVATAR);
+    assert_eq!(
+        host.read_blob(&w.did, &avatar).await.unwrap().unwrap().1,
+        AVATAR
+    );
     // No group yet.
     assert!(
         host.group_record(&w.did, &meta_space(&w.did), "org.atgrp.about", "self")
@@ -647,6 +650,7 @@ async fn leaves_nothing_behind_when_the_copy_fails() {
     assert!(
         w.h.host
             .read_blob(&w.did, &Cid::of_raw(AVATAR))
+            .await
             .unwrap()
             .is_none()
     );
@@ -745,7 +749,13 @@ async fn copies_a_file_that_comes_slower_than_a_call_is_waited_on() {
     assert!(started.elapsed() > group_host::OUTGOING_TIMEOUT);
     assert_eq!(out["blobs"], 1);
     let avatar = Cid::of_raw(AVATAR);
-    let copied = w.h.host.read_blob(&w.did, &avatar).unwrap().unwrap().1;
+    let copied =
+        w.h.host
+            .read_blob(&w.did, &avatar)
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
     assert_eq!(copied, AVATAR);
 }
 
@@ -1095,6 +1105,7 @@ async fn brings_its_spaces_and_tells_them_once_it_is_switched_on() {
     );
     assert_eq!(
         host.read_blob(&w.did, &Cid::parse(&photo).unwrap())
+            .await
             .unwrap()
             .unwrap()
             .1,

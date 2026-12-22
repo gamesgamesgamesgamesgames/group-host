@@ -10,6 +10,7 @@ use atproto::space::{COMMIT_MAC, Commit, LtHash, RECORD_MAC, accept_signature, e
 use atproto::space_auth::{self, Kind, Make};
 use atproto::{Cid, Curve, Keypair, Value, drisl};
 use axum::Router;
+use axum::body::Bytes;
 use axum::routing::post;
 use common::spaces::*;
 use common::{Running, serve, start};
@@ -631,11 +632,13 @@ async fn serves_and_lists_a_spaces_blobs() {
     let f = fixture().await;
     let picture =
         f.h.host
-            .upload_blob(&f.group, b"picture", "image/png")
+            .upload_blob(&f.group, Bytes::from_static(b"picture"), "image/png")
+            .await
             .unwrap();
     let elsewhere =
         f.h.host
-            .upload_blob(&f.group, b"elsewhere", "image/png")
+            .upload_blob(&f.group, Bytes::from_static(b"elsewhere"), "image/png")
+            .await
             .unwrap();
     let link = |r: &Json| r["ref"]["$link"].as_str().unwrap().to_string();
     let about = |avatar: &Json| json!({"$type": "org.atgrp.about", "displayName": "Riders", "avatar": avatar});
@@ -755,7 +758,10 @@ async fn serves_and_lists_a_spaces_blobs() {
 async fn keeps_a_blob_of_a_deleted_space_its_repo_still_references() {
     let f = fixture().await;
     let host = &f.h.host;
-    let picture = host.upload_blob(&f.group, b"picture", "image/png").unwrap();
+    let picture = host
+        .upload_blob(&f.group, Bytes::from_static(b"picture"), "image/png")
+        .await
+        .unwrap();
     let about = json!({"$type": "org.atgrp.about", "displayName": "Riders", "avatar": picture});
     let own = host
         .create_space(&f.group, "org.atgrp.content", "own", &open())
@@ -1291,18 +1297,16 @@ fn a_space_write_builds_on_the_revision_it_read() {
         store
             .space_commit("did:plc:a", "s", None, &head, &changes, false)
             .unwrap()
-            .is_some()
     );
     // A second first write, or one from a revision no longer the latest,
     // changes nothing.
     assert!(
-        store
+        !store
             .space_commit("did:plc:a", "s", None, &head, &changes, false)
             .unwrap()
-            .is_none()
     );
     assert!(
-        store
+        !store
             .space_commit(
                 "did:plc:a",
                 "s",
@@ -1312,7 +1316,6 @@ fn a_space_write_builds_on_the_revision_it_read() {
                 false
             )
             .unwrap()
-            .is_none()
     );
     assert_eq!(store.space_head("did:plc:a", "s").unwrap(), Some(head));
 }
