@@ -314,7 +314,7 @@ impl Host {
                 let blob = self.as_moving((did, nsid, REPO_AT_MOST), read).await?;
                 let kind = blob.mime_type.as_deref();
                 let kind = kind.unwrap_or("application/octet-stream");
-                self.upload_blob(did, &blob.bytes, kind)?;
+                self.upload_blob(did, blob.bytes, kind).await?;
                 files += 1;
             }
             let read = |pds, auth| async move { account(pds, auth).repo(space).await };

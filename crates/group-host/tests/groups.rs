@@ -6,6 +6,7 @@ mod common;
 
 use atproto::plc::Op;
 use atproto::{Curve, Keypair};
+use axum::body::Bytes;
 use common::groups::*;
 use common::spaces::*;
 use common::start;
@@ -138,7 +139,11 @@ async fn shows_a_group_as_each_viewer_may_see_it() {
     )
     .await;
     let (meta, members) = (meta_space(&did), members_space(&did));
-    let picture = h.host.upload_blob(&did, b"face", "image/png").unwrap();
+    let picture = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"face"), "image/png")
+        .await
+        .unwrap();
     h.host
         .space_write(
             &did,

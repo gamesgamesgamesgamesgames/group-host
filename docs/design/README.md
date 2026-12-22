@@ -33,7 +33,7 @@ under `org.atgrp.internal.*`, and may change.
 | What | Where |
 | --- | --- |
 | The group's identity | its DID document in the PLC directory, changed with the host's rotation key and any recovery keys ([recovery](recovery.md)) |
-| Its public records and files | its repo here |
+| Its public records and files | its repo here, with the files' bytes on disk or in a bucket (`BLOB_STORE`, [config](../reference/config.md)) |
 | Its `about` record and settings (`config`) | its `meta` space, in the group's repo there |
 | Its roles, memberships, rules, labeler and spaces | its `members` space, in the group's repo there |
 | What members write in its spaces | each member's own repo in the space, on their own PDS |

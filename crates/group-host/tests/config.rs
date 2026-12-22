@@ -1,6 +1,6 @@
 //! The config the environment gives, and what it refuses.
 
-use group_host::config::{Brand, Config};
+use group_host::config::{Blobs, Brand, Config, S3, Secret};
 use std::collections::HashMap;
 
 fn config(vars: &[(&str, &str)]) -> anyhow::Result<Config> {
@@ -304,4 +304,88 @@ fn the_host_shows_itself_as_its_operator_names_it() {
     );
     // The console's own palette is no palette at all.
     assert_eq!(config(&[("PALETTE", "paper")]).unwrap().brand.palette, None);
+}
+
+#[test]
+fn blobs_are_kept_on_disk_or_in_a_bucket() {
+    assert_eq!(config(&[]).unwrap().blobs, Blobs::Disk);
+    assert_eq!(
+        config(&[("BLOB_STORE", "disk")]).unwrap().blobs,
+        Blobs::Disk
+    );
+    let r2 = [
+        ("BLOB_STORE", "s3"),
+        ("S3_ENDPOINT", "https://account.r2.cloudflarestorage.com"),
+        ("S3_BUCKET", "blobs"),
+        ("S3_ACCESS_KEY_ID", "key"),
+        ("S3_SECRET_ACCESS_KEY", "secret"),
+    ];
+    let mut unset = r2.to_vec();
+    unset.extend([("S3_REGION", ""), ("S3_PREFIX", "/")]);
+    assert_eq!(config(&unset).unwrap(), config(&r2).unwrap());
+    let c = config(&r2).unwrap();
+    let s3 = S3 {
+        endpoint: "https://account.r2.cloudflarestorage.com".parse().unwrap(),
+        bucket: "blobs".into(),
+        region: "us-east-1".into(),
+        prefix: "".into(),
+        key_id: "key".into(),
+        secret: Secret("secret".into()),
+    };
+    assert_eq!(c.blobs, Blobs::S3(Box::new(s3)));
+    assert!(!format!("{c:?}").contains("\"secret\""));
+
+    let mut named = r2.to_vec();
+    named.extend([("S3_REGION", "auto"), ("S3_PREFIX", "/group-host/blobs/")]);
+    let Blobs::S3(c) = config(&named).unwrap().blobs else {
+        panic!("a bucket");
+    };
+    assert_eq!(
+        (c.region.as_str(), c.prefix.as_str()),
+        ("auto", "group-host/blobs/")
+    );
+
+    let err = |vars: &[(&str, &str)]| config(vars).unwrap_err().to_string();
+    assert_eq!(
+        err(&[("BLOB_STORE", "r2")]),
+        "BLOB_STORE is disk or s3, not r2"
+    );
+    for missing in [
+        "S3_ENDPOINT",
+        "S3_BUCKET",
+        "S3_ACCESS_KEY_ID",
+        "S3_SECRET_ACCESS_KEY",
+    ] {
+        let without: Vec<_> = r2.iter().filter(|(k, _)| *k != missing).copied().collect();
+        assert_eq!(
+            err(&without),
+            format!("{missing} is unset, and BLOB_STORE is s3")
+        );
+        let mut empty = without.clone();
+        empty.push((missing, ""));
+        assert_eq!(
+            err(&empty),
+            format!("{missing} is unset, and BLOB_STORE is s3")
+        );
+    }
+    for endpoint in [
+        "account.r2.cloudflarestorage.com",
+        "ftp://store.example",
+        "https://store.example/blobs",
+        "https://store.example/?x=1",
+        "https://key:secret@store.example",
+        "https://key@store.example",
+    ] {
+        let mut at = r2.to_vec();
+        at.push(("S3_ENDPOINT", endpoint));
+        assert_eq!(
+            err(&at),
+            "S3_ENDPOINT is no http or https origin without credentials"
+        );
+    }
+    for prefix in ["./blobs", "group-host/../blobs", "/.."] {
+        let mut under = r2.to_vec();
+        under.push(("S3_PREFIX", prefix));
+        assert!(err(&under).starts_with("S3_PREFIX has a . or .. segment"));
+    }
 }

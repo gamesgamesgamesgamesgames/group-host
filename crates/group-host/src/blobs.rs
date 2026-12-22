@@ -1,8 +1,8 @@
-//! Blobs: files on disk under `DATA_DIR/blobs`, named by CID in each
-//! account's own directory. An upload is temporary; a write whose record
-//! references it makes it permanent, and one that drops the last reference
-//! deletes it. Temporary blobs no record took within a day are swept. Only
-//! a blob a record references is served.
+//! Blobs: files under `DATA_DIR/blobs` or objects in an S3 bucket, named
+//! by CID under each account's own name. An upload is temporary; a write
+//! whose record references it makes it permanent, and one that drops the
+//! last reference queues its bytes for deletion. Temporary blobs no record
+//! took within a day are swept. Only a blob a record references is served.
 //!
 //! An image of an account's is also served for a page to draw, at
 //! `/img/{did}/{cid}`, to whoever may see a record that holds it: anyone,
@@ -14,7 +14,10 @@
 
 use crate::Host;
 use crate::authority::Access;
-use crate::store::{Blob, Store};
+use crate::authority::{jitter, retry_delay};
+use crate::config::{Blobs, Config};
+use crate::s3::Bucket;
+use crate::store::{Blob, BlobDeletion, Store};
 use crate::time::now_millis;
 use crate::xrpc::internal;
 use anyhow::Result;
@@ -22,30 +25,126 @@ use atproto::Cid;
 use atproto::lex::Raw;
 use atproto_server::Error;
 use atproto_server::methods::Reply;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 /// How long an upload waits for a record to reference it.
 pub const TEMPORARY_FOR: i64 = 24 * 60 * 60 * 1000;
 
-impl Host {
-    fn blob_path(&self, did: &str, cid: &Cid) -> PathBuf {
-        let dir = did.replace(':', "_");
-        self.config
-            .data_dir
-            .join("blobs")
-            .join(dir)
-            .join(cid.to_string())
+pub enum BlobStore {
+    Disk(PathBuf),
+    S3(Bucket),
+}
+
+fn name(did: &str, cid: &Cid) -> String {
+    format!("{}/{cid}", did.replace(':', "_"))
+}
+
+impl BlobStore {
+    pub fn new(config: &Config, http: reqwest::Client) -> BlobStore {
+        match &config.blobs {
+            Blobs::Disk => BlobStore::Disk(config.data_dir.join("blobs")),
+            Blobs::S3(s3) => BlobStore::S3(Bucket::new(*s3.clone(), http)),
+        }
     }
 
+    async fn put(&self, name: &str, bytes: Bytes) -> anyhow::Result<()> {
+        match self {
+            BlobStore::Disk(dir) => Ok(write(&dir.join(name), &bytes).await?),
+            BlobStore::S3(bucket) => bucket.put(name, bytes).await,
+        }
+    }
+
+    async fn get(&self, name: &str) -> anyhow::Result<Vec<u8>> {
+        match self {
+            BlobStore::Disk(dir) => Ok(tokio::fs::read(dir.join(name)).await?),
+            BlobStore::S3(bucket) => bucket.get(name).await,
+        }
+    }
+
+    async fn delete(&self, name: &str) -> anyhow::Result<()> {
+        let dir = match self {
+            BlobStore::Disk(dir) => dir,
+            BlobStore::S3(bucket) => return bucket.delete(name).await,
+        };
+        match tokio::fs::remove_file(dir.join(name)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Writes the file whole or not at all: a reader never sees part of it.
+async fn write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().expect("a blob's file is in a directory");
+    tokio::fs::create_dir_all(dir).await?;
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    tokio::fs::write(&part, bytes).await?;
+    tokio::fs::rename(&part, path).await
+}
+
+/// Per-name locks: a delete never removes bytes an upload is putting back.
+#[derive(Default)]
+pub(crate) struct Turns(std::sync::Mutex<HashMap<String, Users>>);
+
+#[derive(Default)]
+struct Users {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    count: usize,
+}
+
+struct Turn<'a> {
+    turns: &'a Turns,
+    name: String,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Turns {
+    async fn of(&self, name: &str) -> Turn<'_> {
+        let lock = {
+            let mut locks = self.0.lock().expect("not poisoned");
+            let users = locks.entry(name.to_string()).or_default();
+            users.count += 1;
+            users.lock.clone()
+        };
+        let mut turn = Turn {
+            turns: self,
+            name: name.to_string(),
+            held: None,
+        };
+        turn.held = Some(lock.lock_owned().await);
+        turn
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.held = None;
+        let mut locks = self.turns.0.lock().expect("not poisoned");
+        let users = locks.get_mut(&self.name).expect("a turn's name is kept");
+        users.count -= 1;
+        if users.count == 0 {
+            locks.remove(&self.name);
+        }
+    }
+}
+
+impl Host {
     /// Keeps `bytes` as a temporary blob of `did`'s, answering the
     /// reference a record holds it by.
-    pub fn upload_blob(&self, did: &str, bytes: &[u8], mime_type: &str) -> Result<Value, Error> {
+    pub async fn upload_blob(
+        &self,
+        did: &str,
+        bytes: Bytes,
+        mime_type: &str,
+    ) -> Result<Value, Error> {
         let account = self.store.account(did).map_err(internal)?;
         if account.is_none() {
             return Err(Error::new(
@@ -59,44 +158,64 @@ impl Host {
             let said = format!("a blob is {limit} bytes at most");
             return Err(Error::new(StatusCode::BAD_REQUEST, "BlobTooLarge", said));
         }
-        let cid = Cid::of_raw(bytes);
+        let cid = Cid::of_raw(&bytes);
         let mime_type = if mime_type.is_empty() {
             "application/octet-stream"
         } else {
             mime_type
         };
-        self.write_blob(did, &cid, bytes).map_err(internal)?;
+        let name = name(did, &cid);
+        let size = bytes.len();
+        let _turn = self.blob_turns.of(&name).await;
+        let written = self.blob_store.put(&name, bytes).await;
+        written.map_err(internal)?;
         let kept = self
             .store
-            .put_blob(did, &cid, mime_type, bytes.len() as i64, now_millis());
+            .put_blob(did, &cid, mime_type, size as i64, now_millis());
         kept.map_err(internal)?;
         Ok(
-            json!({"$type": "blob", "ref": {"$link": cid.to_string()}, "mimeType": mime_type, "size": bytes.len()}),
+            json!({"$type": "blob", "ref": {"$link": cid.to_string()}, "mimeType": mime_type, "size": size}),
         )
     }
 
-    /// Writes the file whole or not at all: a reader never sees part of it.
-    fn write_blob(&self, did: &str, cid: &Cid, bytes: &[u8]) -> std::io::Result<()> {
-        let path = self.blob_path(did, cid);
-        std::fs::create_dir_all(path.parent().expect("a blob's file is in a directory"))?;
-        let part = path.with_extension(format!("{}.part", std::process::id()));
-        std::fs::write(&part, bytes)?;
-        std::fs::rename(&part, &path)
-    }
-
     /// `did`'s blob `cid`, and its bytes, once a record references it.
-    pub fn read_blob(&self, did: &str, cid: &Cid) -> anyhow::Result<Option<(Blob, Vec<u8>)>> {
+    pub async fn read_blob(&self, did: &str, cid: &Cid) -> anyhow::Result<Option<(Blob, Vec<u8>)>> {
         let Some(blob) = self.store.blob(did, cid)?.filter(|b| !b.temporary) else {
             return Ok(None);
         };
-        let bytes = std::fs::read(self.blob_path(did, cid))?;
+        let bytes = self.blob_store.get(&name(did, cid)).await?;
         Ok(Some((blob, bytes)))
     }
 
-    /// Deletes the files of blobs the database has let go.
-    pub(crate) fn remove_blobs<'a>(&self, blobs: impl IntoIterator<Item = (&'a str, &'a Cid)>) {
-        for (did, cid) in blobs {
-            let _ = std::fs::remove_file(self.blob_path(did, cid));
+    pub(crate) fn delete_let_go(&self) {
+        self.let_go.notify_one();
+    }
+
+    pub async fn delete_blobs(&self, now: i64) -> anyhow::Result<usize> {
+        let mut deleted = 0;
+        for BlobDeletion { did, cid, attempts } in self.store.blob_deletions(now)? {
+            let name = name(&did, &cid);
+            let _turn = self.blob_turns.of(&name).await;
+            if self.store.dequeue_if_kept(&did, &cid)? || self.store.blob(&did, &cid)?.is_some() {
+                continue;
+            }
+            let Err(e) = self.blob_store.delete(&name).await else {
+                self.store.blob_deleted(&did, &cid)?;
+                deleted += 1;
+                continue;
+            };
+            let attempts = attempts + 1;
+            tracing::warn!(blob = name, attempts, error = %e, "failed to delete a blob's bytes");
+            let due = now + jitter(retry_delay(attempts)) * 1000;
+            self.store.delete_blob_later(&did, &cid, attempts, due)?;
+        }
+        Ok(deleted)
+    }
+
+    pub async fn delete_blobs_noted(&self, now: i64) {
+        match self.delete_blobs(now).await {
+            Ok(deleted) => tracing::debug!(deleted, "deleted queued blobs"),
+            Err(e) => tracing::warn!(error = %e, "failed to delete queued blobs"),
         }
     }
 
@@ -104,8 +223,8 @@ impl Host {
     /// how many.
     pub fn sweep_blobs(&self, now: i64) -> anyhow::Result<usize> {
         let swept = self.store.sweep_blobs(now - TEMPORARY_FOR)?;
-        self.remove_blobs(swept.iter().map(|(did, cid)| (did.as_str(), cid)));
-        Ok(swept.len())
+        self.delete_let_go();
+        Ok(swept)
     }
 }
 
@@ -191,7 +310,7 @@ pub async fn image(
     if !host.may_see(&did, &cid, who.as_deref()).unwrap_or(false) {
         return gone();
     }
-    let read = host.read_blob(&did, &cid).ok().flatten();
+    let read = host.read_blob(&did, &cid).await.ok().flatten();
     let Some((blob, bytes)) = read.filter(|(b, _)| IMAGES.contains(&b.mime_type.as_str())) else {
         return gone();
     };
@@ -223,4 +342,26 @@ pub(crate) fn sandboxed(reply: Reply<Raw>) -> Reply<Raw> {
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; sandbox"),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Turns;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn keeps_a_lock_while_anyone_holds_or_waits_for_it() {
+        let turns = Turns::default();
+        let first = turns.of("a").await;
+        let gave_up = tokio::time::timeout(Duration::from_millis(10), turns.of("a")).await;
+        assert!(gave_up.is_err());
+        let let_go = async {
+            tokio::task::yield_now().await;
+            drop(first);
+            assert_eq!(turns.0.lock().unwrap().len(), 1);
+        };
+        let (second, ()) = tokio::join!(turns.of("a"), let_go);
+        drop(second);
+        assert!(turns.0.lock().unwrap().is_empty());
+    }
 }

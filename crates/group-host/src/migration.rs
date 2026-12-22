@@ -212,7 +212,7 @@ pub async fn migrate_export(
         "blob" => {
             let cid = p.cid.as_ref().ok_or_else(|| required("cid"))?;
             let cid = Cid::parse(cid.as_str()).map_err(|e| invalid(format!("cid: {e}")))?;
-            let read = host.read_blob(group, &cid).map_err(internal)?;
+            let read = host.read_blob(group, &cid).await.map_err(internal)?;
             let (blob, bytes) =
                 read.ok_or_else(|| refused("BlobNotFound", "no such file of the group's"))?;
             Ok(Reply::bytes(blob.mime_type, bytes))
@@ -463,8 +463,7 @@ impl Host {
         let gone = self.store.delete_account(did, &[]);
         let forgotten = gone.is_ok();
         tracing::info!(did, forgotten, "an account taken in part way");
-        let blobs = gone.unwrap_or_default();
-        self.remove_blobs(blobs.iter().map(|cid| (did, cid)));
+        self.delete_let_go();
     }
 }
 
@@ -578,7 +577,8 @@ async fn receive(
         if Cid::of_raw(&bytes).to_string() != cid {
             return Err(source(format!("the file {cid} is not what it says")));
         }
-        host.upload_blob(group, &bytes, blob["mimeType"].as_str().unwrap_or_default())?;
+        let mime = blob["mimeType"].as_str().unwrap_or_default();
+        host.upload_blob(group, bytes, mime).await?;
     }
 
     let records = writes.len();

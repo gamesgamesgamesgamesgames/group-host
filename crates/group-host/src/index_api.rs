@@ -229,7 +229,7 @@ impl Host {
             if !self.store.space_has_blob(repo, space, cid).ok()? {
                 return None;
             }
-            let (blob, bytes) = self.read_blob(repo, cid).ok()??;
+            let (blob, bytes) = self.read_blob(repo, cid).await.ok()??;
             return Some((blob.mime_type, bytes));
         }
         let doc = self.identity.document_now(repo).await.ok()?;

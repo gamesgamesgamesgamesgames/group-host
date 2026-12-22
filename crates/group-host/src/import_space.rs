@@ -415,7 +415,7 @@ pub async fn import_account_space(
         _ => {
             let mime = headers.get(header::CONTENT_TYPE);
             let mime = mime.and_then(|v| v.to_str().ok()).unwrap_or_default();
-            let blob = host.upload_blob(did, &bytes, mime)?;
+            let blob = host.upload_blob(did, bytes, mime).await?;
             out.cid = blob["ref"]["$link"].as_str().map(String::from);
         }
     }

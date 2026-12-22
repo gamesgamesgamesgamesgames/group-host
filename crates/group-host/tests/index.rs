@@ -10,6 +10,7 @@ use atproto::space::{
 };
 use atproto::{Cid, Curve, Keypair, Value, drisl};
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -112,7 +113,11 @@ async fn indexes_a_member_writing_at_another_host() {
     );
 
     // And reads on from there as he writes again.
-    let picture = b.host.upload_blob(&bob, b"a map", "image/png").unwrap();
+    let picture = b
+        .host
+        .upload_blob(&bob, Bytes::from_static(b"a map"), "image/png")
+        .await
+        .unwrap();
     b.host
         .space_write(
             &bob,
@@ -150,7 +155,11 @@ async fn indexes_a_member_writing_at_another_host() {
     assert_eq!(got.headers["content-type"], "image/png");
     assert_eq!(got.headers["x-content-type-options"], "nosniff");
     // One not in the space, or not his, is not found.
-    let other = b.host.upload_blob(&bob, b"elsewhere", "image/png").unwrap();
+    let other = b
+        .host
+        .upload_blob(&bob, Bytes::from_static(b"elsewhere"), "image/png")
+        .await
+        .unwrap();
     let other = other["ref"]["$link"].as_str().unwrap();
     let got = read(
         &a,
@@ -170,7 +179,11 @@ async fn indexes_a_member_writing_at_another_host() {
     .await;
     assert_eq!(got.status, 400);
     // The group's own files in the space, from the store.
-    let ours = a.host.upload_blob(&did, b"ours", "image/png").unwrap();
+    let ours = a
+        .host
+        .upload_blob(&did, Bytes::from_static(b"ours"), "image/png")
+        .await
+        .unwrap();
     a.host
         .space_write(
             &did,
@@ -230,7 +243,11 @@ async fn a_public_space_is_for_anyone_signed_in() {
     .await;
     let policy = json!({"$type": "org.atgrp.policy", "publicRead": true, "grants": []});
     let space = &make_space(&h, &alice, &did, "org.atgrp.board", "open", policy).await;
-    let picture = h.host.upload_blob(&did, b"a map", "image/png").unwrap();
+    let picture = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"a map"), "image/png")
+        .await
+        .unwrap();
     h.host
         .space_write(
             &did,
