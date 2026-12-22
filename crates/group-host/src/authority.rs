@@ -853,8 +853,8 @@ impl Host {
     /// own repo in it go, it is remembered as deleted, and every syncer
     /// registered for it, lapsed or not, is owed word of it.
     pub fn end_space(&self, authority: &str, space: &str) -> Result<()> {
-        let (orphans, registered) = self.store.delete_space(space, authority, now())?;
-        self.remove_blobs(orphans.iter().map(|cid| (authority, cid)));
+        let registered = self.store.delete_space(space, authority, now())?;
+        self.delete_let_go();
         let (syncers, space) = (self.syncers(), space.to_string());
         tokio::spawn(async move {
             let deleted = SyncerUpdate::SpaceDeleted;

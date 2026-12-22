@@ -62,6 +62,7 @@ pub mod rbac;
 pub mod recovery;
 pub mod repo;
 pub mod reserved;
+pub mod s3;
 pub mod schema;
 pub mod scopes;
 pub mod secrets;
@@ -91,6 +92,10 @@ use tokio::net::TcpListener;
 pub struct Host {
     pub config: Config,
     pub store: store::Store,
+    blob_store: blobs::BlobStore,
+    blob_turns: blobs::Turns,
+    /// Wakes the blob deletion task.
+    let_go: tokio::sync::Notify,
     pub secrets: secrets::Secrets,
     pub plc: plc::Directory,
     /// Other accounts' documents and handles, as read.
@@ -153,6 +158,7 @@ impl Host {
         let public = outgoing(&config);
         let net = public.clone().build()?;
         let reading = reading(&public)?;
+        let blob_store = blobs::BlobStore::new(&config, storing()?);
         let plc = plc::Directory::new(&config.plc_url, net.http.clone());
         let identity = net.resolver;
         let (console, console_client) =
@@ -165,6 +171,9 @@ impl Host {
         Ok(Host {
             config,
             store,
+            blob_store,
+            blob_turns: Default::default(),
+            let_go: Default::default(),
             secrets,
             plc,
             identity,
@@ -252,6 +261,16 @@ fn reading(public: &Public) -> reqwest::Result<Guarded> {
         .connect_timeout(Some(OUTGOING_TIMEOUT))
         .read_timeout(Some(OUTGOING_TIMEOUT));
     silent.guarded()
+}
+
+/// The bucket's client: no redirects, and [`reading`]'s timeouts.
+fn storing() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(READING_TIMEOUT)
+        .connect_timeout(OUTGOING_TIMEOUT)
+        .read_timeout(OUTGOING_TIMEOUT)
+        .build()
 }
 
 /// The host's routes, each request logged and counted
@@ -424,6 +443,16 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             let invites = sweeping.sweep_invites(time::now_millis()).await;
             tracing::info!(?invites, "took back the invites lapsed");
             tokio::time::sleep(std::time::Duration::from_secs(60 * 60)).await;
+        }
+    });
+    // Also wakes each minute, for retries that have come due.
+    let deleting = host.clone();
+    tokio::spawn(async move {
+        loop {
+            let woken = deleting.let_go.notified();
+            deleting.delete_blobs_noted(time::now_millis()).await;
+            let minute = std::time::Duration::from_secs(60);
+            let _ = tokio::time::timeout(minute, woken).await;
         }
     });
     // The index reads the spaces whose writers moved, as they move, and

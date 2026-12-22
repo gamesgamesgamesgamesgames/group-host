@@ -4,6 +4,7 @@
 
 mod common;
 
+use axum::body::Bytes;
 use common::groups::*;
 use common::oauth::*;
 use common::spaces::*;
@@ -342,7 +343,11 @@ async fn invites_are_taken_back_turned_down_or_lapse() {
     .await;
     // A face, and no name, as a group moved here from a host that kept
     // none may have: the invitee's list shows the face alone.
-    let picture = h.host.upload_blob(&did, b"face", "image/png").unwrap();
+    let picture = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"face"), "image/png")
+        .await
+        .unwrap();
     h.host
         .space_write(
             &did,

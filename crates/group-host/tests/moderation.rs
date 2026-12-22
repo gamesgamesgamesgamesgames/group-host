@@ -4,6 +4,7 @@
 
 mod common;
 
+use axum::body::Bytes;
 use common::groups::*;
 use common::oauth::{App, group_token};
 use common::spaces::*;
@@ -1437,7 +1438,11 @@ async fn takes_out_of_the_space_what_the_group_takes_down() {
     // a map.
     let dan = h.host.create_account("dan.groups.test").await.unwrap();
     membership(&h, &did, &dan, &["member"]).await;
-    let map = h.host.upload_blob(&dan, b"a map", "image/png").unwrap();
+    let map = h
+        .host
+        .upload_blob(&dan, Bytes::from_static(b"a map"), "image/png")
+        .await
+        .unwrap();
     let event = |rkey: &str, value: Json| Write::Create {
         collection: "com.example.event".into(),
         rkey: rkey.into(),
@@ -1663,8 +1668,16 @@ async fn shows_a_moderator_what_was_taken_down_where_they_review_it() {
     // the group takes down; and a picnic with a flyer, which it leaves.
     let dan = h.host.create_account("dan.groups.test").await.unwrap();
     membership(&h, &did, &dan, &["member"]).await;
-    let map = h.host.upload_blob(&dan, b"a map", "image/png").unwrap();
-    let flyer = h.host.upload_blob(&dan, b"a flyer", "image/png").unwrap();
+    let map = h
+        .host
+        .upload_blob(&dan, Bytes::from_static(b"a map"), "image/png")
+        .await
+        .unwrap();
+    let flyer = h
+        .host
+        .upload_blob(&dan, Bytes::from_static(b"a flyer"), "image/png")
+        .await
+        .unwrap();
     let event = |rkey: &str, value: Json| Write::Create {
         collection: "com.example.event".into(),
         rkey: rkey.into(),

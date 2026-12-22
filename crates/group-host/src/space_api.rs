@@ -653,7 +653,7 @@ pub async fn get_blob(
     if !referenced.map_err(internal)? {
         return Err(not_found());
     }
-    let found = host.read_blob(did, &cid).map_err(internal)?;
+    let found = host.read_blob(did, &cid).await.map_err(internal)?;
     let (blob, bytes) = found.ok_or_else(not_found)?;
     // A download, never shown in place.
     let download = format!("attachment; filename=\"{cid}\"");

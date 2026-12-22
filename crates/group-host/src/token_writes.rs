@@ -506,7 +506,7 @@ pub async fn upload_blob(
     host.spend(&[crate::limits::BLOBS], group, 1)?;
     let limit = host.config.blob_upload_limit;
     let bytes = crate::xrpc::read_body(body, limit, "BlobTooLarge").await?;
-    let blob = host.upload_blob(group, &bytes, mime)?;
+    let blob = host.upload_blob(group, bytes, mime).await?;
     let blob = lex::typed(blob)?;
     Ok(in_repo::upload_blob::Output::new(blob))
 }

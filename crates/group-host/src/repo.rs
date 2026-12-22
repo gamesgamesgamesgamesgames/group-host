@@ -409,10 +409,9 @@ impl Host {
             .store
             .commit(&account.did, &head.cid, &new, &changes, &events);
         let raced = format!("{did}'s repo moved under a write");
-        let orphans = moved
-            .and_then(|moved| moved.context(raced))
-            .map_err(internal)?;
-        self.remove_blobs(orphans.iter().map(|cid| (account.did.as_str(), cid)));
+        let made = moved.and_then(|moved| moved.then_some(()).context(raced));
+        made.map_err(internal)?;
+        self.delete_let_go();
         self.announce();
         let committed = Committed {
             cid: new.cid,

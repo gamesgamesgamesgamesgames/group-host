@@ -74,10 +74,9 @@ impl Host {
     /// as it was, to be deleted again.
     pub async fn delete_account(&self, did: &str) -> Result<bool> {
         let ended = self.tombstone(did).await?;
-        let blobs = self
-            .store
-            .delete_account(did, &[account_status(did, Some("deleted"))])?;
-        self.remove_blobs(blobs.iter().map(|cid| (did, cid)));
+        let deleted = [account_status(did, Some("deleted"))];
+        self.store.delete_account(did, &deleted)?;
+        self.delete_let_go();
         self.announce();
         Ok(ended)
     }

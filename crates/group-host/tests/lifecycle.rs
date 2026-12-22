@@ -5,6 +5,7 @@
 mod common;
 
 use atproto::plc::Signed;
+use axum::body::Bytes;
 use common::groups::*;
 use common::spaces::*;
 use common::{Running, start, turn};
@@ -252,7 +253,11 @@ async fn a_group_deleted_is_gone() {
     // On http, so that it calls syncers' endpoints here.
     let h = start(&[("PUBLIC_URL", "http://host.test")], false).await;
     let (did, [alice, _, carol]) = group(&h).await;
-    let picture = h.host.upload_blob(&did, b"face", "image/png").unwrap();
+    let picture = h
+        .host
+        .upload_blob(&did, Bytes::from_static(b"face"), "image/png")
+        .await
+        .unwrap();
     h.host
         .space_write(
             &did,
@@ -308,6 +313,12 @@ async fn a_group_deleted_is_gone() {
     assert!(h.host.store.space(&meta_space(&did)).unwrap().is_none());
     let cid = atproto::Cid::parse(picture["ref"]["$link"].as_str().unwrap()).unwrap();
     assert_eq!(h.host.store.blob(&did, &cid).unwrap(), None);
+    let file = h.data.path().join("blobs").join(did.replace(':', "_"));
+    let file = file.join(cid.to_string());
+    assert!(file.exists());
+    let now = group_host::time::now_millis();
+    assert_eq!(h.host.delete_blobs(now).await.unwrap(), 1);
+    assert!(!file.exists());
     // Its DID is ended in the directory.
     let ops = h.plc.ops.lock().unwrap()[&did].clone();
     assert!(matches!(ops.last(), Some(Signed::Tombstone { .. })));

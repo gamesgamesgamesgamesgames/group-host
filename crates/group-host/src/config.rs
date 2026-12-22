@@ -58,6 +58,8 @@ pub struct Config {
     pub crawlers: Vec<String>,
     /// The most bytes one blob may be, `BLOB_UPLOAD_LIMIT`.
     pub blob_upload_limit: u64,
+    /// Where blob bytes are kept, `BLOB_STORE`.
+    pub blobs: Blobs,
     /// Where the console is, `CONSOLE_URL`, with no trailing slash: where
     /// a member approves an app signing in as their group. The public URL
     /// unless set, as when the console is served beside the host.
@@ -202,6 +204,78 @@ impl Brand {
     }
 }
 
+/// Where blob bytes are kept: `disk` by default, or `s3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blobs {
+    /// Files under `DATA_DIR/blobs`.
+    Disk,
+    S3(Box<S3>),
+}
+
+/// An S3-compatible bucket, from the `S3_*` variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3 {
+    /// `S3_ENDPOINT`, an http or https origin.
+    pub endpoint: reqwest::Url,
+    /// `S3_BUCKET`.
+    pub bucket: String,
+    /// `S3_REGION`, `us-east-1` by default.
+    pub region: String,
+    /// `S3_PREFIX`, ending in `/` unless empty.
+    pub prefix: String,
+    /// `S3_ACCESS_KEY_ID`.
+    pub key_id: String,
+    /// `S3_SECRET_ACCESS_KEY`.
+    pub secret: Secret,
+}
+
+/// A value `Debug` never prints.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
+impl S3 {
+    fn from(var: &impl Fn(&str) -> Option<String>) -> Result<S3> {
+        let needed = |name: &str| {
+            let set = var(name).filter(|v| !v.is_empty());
+            set.with_context(|| format!("{name} is required when BLOB_STORE is s3"))
+        };
+        let endpoint = needed("S3_ENDPOINT")?;
+        let origin = reqwest::Url::parse(&endpoint).ok().filter(|u| {
+            let bare = u.username().is_empty() && u.password().is_none();
+            let scheme = ["https", "http"].contains(&u.scheme());
+            scheme && bare && u.path() == "/" && u.query().is_none()
+        });
+        let Some(origin) = origin else {
+            bail!("S3_ENDPOINT must be an http or https origin without credentials");
+        };
+        let prefix = var("S3_PREFIX").unwrap_or_default();
+        let prefix = prefix.trim_matches('/');
+        if prefix.split('/').any(|s| s == "." || s == "..") {
+            bail!("S3_PREFIX can't have a . or .. segment: {prefix}");
+        }
+        let prefix = match prefix {
+            "" => String::new(),
+            p => format!("{p}/"),
+        };
+        Ok(S3 {
+            endpoint: origin,
+            bucket: needed("S3_BUCKET")?,
+            region: var("S3_REGION")
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "us-east-1".into()),
+            prefix,
+            key_id: needed("S3_ACCESS_KEY_ID")?,
+            secret: Secret(needed("S3_SECRET_ACCESS_KEY")?),
+        })
+    }
+}
+
 /// The service that finds anyone on the network by what is typed.
 pub const TYPEAHEAD: &str = "https://typeahead.waow.tech/xrpc/tech.waow.typeahead.searchActors";
 
@@ -294,6 +368,11 @@ impl Config {
                 .with_context(|| format!("BLOB_UPLOAD_LIMIT is no number of bytes: {l}"))?,
             None => 50 * 1024 * 1024,
         };
+        let blobs = match var("BLOB_STORE").as_deref() {
+            None | Some("disk") => Blobs::Disk,
+            Some("s3") => Blobs::S3(Box::new(S3::from(&var)?)),
+            Some(other) => bail!("BLOB_STORE must be disk or s3, not {other}"),
+        };
         let provisioning_clients = list("PROVISIONING_CLIENTS");
         let reserved_addresses = list("RESERVED_ADDRESSES");
         if let Some(n) = reserved_addresses
@@ -357,6 +436,7 @@ impl Config {
             reserved_addresses,
             crawlers,
             blob_upload_limit,
+            blobs,
             console_url,
             provisioning_clients,
             actor_search,

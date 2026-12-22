@@ -132,7 +132,10 @@ async fn moves_a_group_whole_to_another_host() {
             .is_some()
     );
     let face = Cid::parse(about["avatar"]["ref"]["$link"].as_str().unwrap()).unwrap();
-    assert_eq!(b.host.read_blob(&did, &face).unwrap().unwrap().1, b"face");
+    assert_eq!(
+        b.host.read_blob(&did, &face).await.unwrap().unwrap().1,
+        b"face"
+    );
     let writers = b.host.store.writers(&calendar, None, 100).unwrap();
     assert!(
         writers
